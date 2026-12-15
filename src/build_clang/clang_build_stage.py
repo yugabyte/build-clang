@@ -186,7 +186,9 @@ class ClangBuildStage:
             LLVM_ENABLE_PROJECTS=';'.join(self.get_enabled_projects()),
             CMAKE_INSTALL_PREFIX=self.install_prefix,
             CMAKE_BUILD_TYPE='Release',
-            LLVM_TARGETS_TO_BUILD='X86;AArch64',
+            # On macOS, X86;AArch64 will attempt to build a "fat" binary supporting both. We only
+            # care about AArch64 macOS, so don't build x86.
+            LLVM_TARGETS_TO_BUILD=('X86;AArch64' if not is_macos() else 'AArch64'),
 
             BUILD_SHARED_LIBS=True,
             CMAKE_EXPORT_COMPILE_COMMANDS=True,
@@ -203,6 +205,10 @@ class ClangBuildStage:
                 COMPILER_RT_ENABLE_IOS=False,
                 COMPILER_RT_ENABLE_WATCHOS=False,
                 COMPILER_RT_ENABLE_TVOS=False,
+                # Matches target in yugabyte-db-thirdparty.
+                CMAKE_OSX_DEPLOYMENT_TARGET='11.2',
+                RUNTIMES_BUILD_ALLOW_DARWIN=True,
+                LLVM_RUNTIME_TARGETS='arm64-apple-darwin',
             )
 
         if self.stage_number >= 3 and use_compiler_rt:
@@ -231,22 +237,30 @@ class ClangBuildStage:
                         '-Wl,--exclude-libs,libgcc.a'
                     )
 
-                # Description for LLVM_ENABLE_LLD from https://llvm.org/docs/CMake.html:
-                #
-                # > This option is equivalent to -DLLVM_USE_LINKER=lld, except during a 2-stage
-                # > build where a dependency is added from the first stage to the second ensuring
-                # > that lld is built before stage2 begins.
-                #
-                # So, simply speaking, this enables the use of lld for building LLVM.
+            # Description for LLVM_ENABLE_LLD from https://llvm.org/docs/CMake.html:
+            #
+            # > This option is equivalent to -DLLVM_USE_LINKER=lld, except during a 2-stage
+            # > build where a dependency is added from the first stage to the second ensuring
+            # > that lld is built before stage2 begins.
+            #
+            # So, simply speaking, this enables the use of lld for building LLVM.
+            #
+            # This is required for LTO, but on macOS it breaks libunwind. libunwind is built
+            # during the last non-LTO stage, so only enable on macOS during LTO stages.
+            if is_linux() or (self.lto and is_macos()):
                 vars['LLVM_ENABLE_LLD'] = True
 
             if (self.stage_number >= 3 and
                     is_linux() and
                     sys_detection.local_sys_conf().short_os_name_and_version() == 'amzn2' and
-                    platform.machine() == 'aarch64'):
+                    platform.machine() == 'aarch64') or \
+                    is_macos():
                 # This turned out to be necessary for the stage 3 build on Amazon Linux 2 on
                 # aarch64. Without this we get a linking error on the UBSAN runtime library.
                 # https://gist.githubusercontent.com/mbautin/508849414af633b9839c27b338b04afe/raw
+                #
+                # This flag also is needed on macOS builds for stages 2+, which end up with
+                # undefined symbol errors otherwise.
                 extra_linker_flags.append('-lc++')
 
             extra_rpath_flags = []
@@ -379,6 +393,9 @@ class ClangBuildStage:
         final_vars: Dict[str, str] = {}
         for k in vars:
             final_vars[k] = to_cmake_option(vars[k])
+            # This is needed on macOS since some flags don't get passed down for building runtimes.
+            if is_macos() and (k.startswith('CMAKE_OSX') or k.startswith('LIB')):
+                final_vars[f'RUNTIMES_arm64-apple-darwin_{k}'] = final_vars[k]
         return final_vars
 
     def get_compilers(self) -> Tuple[str, str]:
@@ -488,7 +505,7 @@ class ClangBuildStage:
                     # Stage 3 (final non-LTO) builds everything and installs directly into
                     # final_install_dir (self.install_prefix for Stage 3 is final_install_dir).
                     #
-                    # Stage 4 and above (LTO stages) only builds clang/lld targets, but using those 
+                    # Stage 4 and above (LTO stages) only builds clang/lld targets, but using those
                     # depends on some of the other libraries that only Stage 3 built.
                     # Stage 5/6 depend on a working stage 4/5 clang/lld, and we want to ultimately
                     # package a toolchain with clang/lld targets from the final LTO stage.
